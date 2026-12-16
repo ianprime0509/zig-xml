@@ -64,22 +64,22 @@ state: State,
 /// - `cdata` - CDATA
 /// - `character_reference` - REF
 /// - `entity_reference` - REF
-spans: std.ArrayListUnmanaged(BufSpan),
+spans: std.ArrayList(BufSpan),
 /// A map of attribute names to indexes.
 /// The keys are slices into `buf`.
-attributes: std.StringArrayHashMapUnmanaged(usize),
+attributes: std.array_hash_map.String(usize),
 /// A map of attribute qnames to indexes.
 /// The key `ns` and `local` values are slices into `buf`.
-q_attributes: std.ArrayHashMapUnmanaged(QName, usize, QNameContext, true),
+q_attributes: std.array_hash_map.Custom(QName, usize, QNameContext, true),
 /// String data for the current element nesting context.
 /// Each element start node appends the name of the element to this buffer, and
 /// the element name is followed by any namespace prefixes and URIs declared on
 /// the element so they can be referenced by `ns_prefixes`.
-strings: std.ArrayListUnmanaged(u8),
+strings: std.ArrayList(u8),
 /// The start indexes of the element names in `strings`.
-element_names: std.ArrayListUnmanaged(StringIndex),
+element_names: std.ArrayList(StringIndex),
 /// The namespace prefixes declared by the current nesting context of elements.
-ns_prefixes: std.ArrayListUnmanaged(std.AutoArrayHashMapUnmanaged(StringIndex, StringIndex)),
+ns_prefixes: std.ArrayList(std.array_hash_map.Auto(StringIndex, StringIndex)),
 /// The Unicode code point associated with the current character reference.
 character: u21,
 
@@ -2554,7 +2554,7 @@ fn checkElementStart(reader: *Reader) !void {
     try reader.element_names.append(reader.gpa, element_name_index);
 
     if (reader.options.namespace_aware) {
-        try reader.ns_prefixes.append(reader.gpa, .{});
+        try reader.ns_prefixes.append(reader.gpa, .empty);
         try reader.checkAttributesNs();
         if (std.mem.indexOfScalar(u8, element_name, ':')) |colon_pos| {
             const prefix = element_name[0..colon_pos];
