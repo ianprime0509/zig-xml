@@ -2508,6 +2508,23 @@ test "streaming ISO-8859-1 longer than the buffer" {
     try expectEqual(.eof, try reader.read());
 }
 
+test "streaming US-ASCII longer than the buffer" {
+    const prefix = "<?xml version='1.0' encoding='US-ASCII'?>\n<r>";
+    const ascii_text: [5000]u8 = @splat('a');
+    var bytes: std.Io.Reader = .fixed(prefix ++ ascii_text ++ "</r>");
+    var streaming_reader: xml.Reader.Streaming = .init(std.testing.allocator, &bytes, .{});
+    defer streaming_reader.deinit();
+    const reader = &streaming_reader.interface;
+
+    try expectEqual(.xml_declaration, try reader.read());
+    try expectEqual(.element_start, try reader.read());
+    try expectEqual(.text, try reader.read());
+    const utf8_text = reader.textRaw();
+    try expectEqualStrings(&ascii_text, utf8_text);
+    try expectEqual(.element_end, try reader.read());
+    try expectEqual(.eof, try reader.read());
+}
+
 fn checkXmlStandalone(reader: *Reader, standalone: []const u8, n_attr: usize) !void {
     if (!std.mem.eql(u8, standalone, "yes") and !std.mem.eql(u8, standalone, "no")) {
         return reader.fatal(.xml_declaration_standalone_malformed, reader.attributeValuePos(n_attr));
