@@ -1,0 +1,7 @@
+{
+  "schema": "zean.outputs.v1",
+  "outputs": [
+    "lean/XmlChars/Generated.lean"
+  ],
+  "retired": []
+}

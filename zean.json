@@ -1,0 +1,6 @@
+{
+  "schema": "zean.project.v1",
+  "clients": ["client.json"],
+  "sourceMap": {"Client.zig": "src/Client.zig"},
+  "captureTarget": {"triple": "aarch64-macos.15.0...15.0", "cpu": "baseline"}
+}
