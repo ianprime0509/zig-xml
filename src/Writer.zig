@@ -25,13 +25,13 @@ state: State,
 /// Each element start node appends the name of the element to this buffer, and
 /// the element name is followed by any namespace prefixes and URIs declared on
 /// the element so they can be referenced by `ns_prefixes`.
-strings: std.ArrayListUnmanaged(u8),
+strings: std.ArrayList(u8),
 /// The start indexes of the element names in `strings`.
-element_names: std.ArrayListUnmanaged(StringIndex),
+element_names: std.ArrayList(StringIndex),
 /// The namespace prefixes declared by the current nesting context of elements.
-ns_prefixes: std.ArrayListUnmanaged(std.AutoArrayHashMapUnmanaged(StringIndex, StringIndex)),
+ns_prefixes: std.ArrayList(std.array_hash_map.Auto(StringIndex, StringIndex)),
 /// Pending namespace prefixes to be declared on the next element start.
-pending_ns: std.AutoArrayHashMapUnmanaged(StringIndex, StringIndex),
+pending_ns: std.array_hash_map.Auto(StringIndex, StringIndex),
 /// A counter for the next generated `ns123` namespace prefix to be used.
 gen_ns_prefix_counter: u32,
 
@@ -334,7 +334,7 @@ fn elementStartInternal(writer: *Writer, prefix: []const u8, local: []const u8) 
     writer.state = .element_start;
 
     if (writer.options.namespace_aware) {
-        var ns_prefixes: std.AutoArrayHashMapUnmanaged(StringIndex, StringIndex) = .empty;
+        var ns_prefixes: std.array_hash_map.Auto(StringIndex, StringIndex) = .empty;
         try ns_prefixes.ensureUnusedCapacity(writer.gpa, writer.pending_ns.count());
         var pending_ns_iter = writer.pending_ns.iterator();
         while (pending_ns_iter.next()) |pending_ns| {
