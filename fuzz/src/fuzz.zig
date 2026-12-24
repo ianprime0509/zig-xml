@@ -6,7 +6,7 @@ const xml = @import("xml");
 export fn zig_fuzz_init() void {}
 
 export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
-    var gpa_state: std.heap.GeneralPurposeAllocator(.{}) = .{};
+    var gpa_state: std.heap.DebugAllocator(.{}) = .init;
     defer assert(gpa_state.deinit() == .ok);
     const gpa = gpa_state.allocator();
     fuzz(gpa, buf[0..@intCast(len)]) catch @panic("OOM");
