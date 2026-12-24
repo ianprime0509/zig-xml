@@ -6,13 +6,13 @@ pub fn build(b: *std.Build) void {
 
     const xml = b.dependency("xml", .{
         .target = target,
-        .optimize = .Debug,
+        .optimize = .safe,
     }).module("xml");
 
     const afl_mod = b.createModule(.{
         .root_source_file = b.path("src/fuzz.zig"),
         .target = target,
-        .optimize = .Debug,
+        .optimize = .safe,
         .stack_check = false,
         .link_libc = true,
         .fuzz = true,
@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     const afl_exe = afl.addInstrumentedExe(
         b,
         target,
-        .Debug,
+        .safe,
         b.option([]const []const u8, "llvm-config-path", "Path to find llvm-config executable"),
         b.systemIntegrationOption("aflplusplus", .{}),
         afl_obj,
@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const repro_mod = b.createModule(.{
         .root_source_file = b.path("src/repro.zig"),
         .target = target,
-        .optimize = .Debug,
+        .optimize = .safe,
         .imports = &.{
             .{ .name = "xml", .module = xml },
         },
