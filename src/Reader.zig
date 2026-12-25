@@ -2616,10 +2616,14 @@ fn checkAttributeValue(reader: *Reader, n: usize) !void {
                 if (std.mem.startsWith(u8, s[i + "&".len ..], "#")) {
                     const end = std.mem.indexOfScalarPos(u8, s, i, ';') orelse return reader.fatal(.character_reference_unclosed, pos + i);
                     const ref = s[i + "&#".len .. end];
-                    const c = if (std.mem.startsWith(u8, ref, "x"))
-                        std.fmt.parseInt(u21, ref["x".len..], 16) catch return reader.fatal(.character_reference_malformed, pos + i)
-                    else
-                        std.fmt.parseInt(u21, ref, 10) catch return reader.fatal(.character_reference_malformed, pos + i);
+                    const hexadecimal = std.mem.startsWith(u8, ref, "x");
+                    const digits = if (hexadecimal) ref[1..] else ref;
+                    for (digits) |digit| {
+                        if (!(if (hexadecimal) std.ascii.isHex(digit) else std.ascii.isDigit(digit)))
+                            return reader.fatal(.character_reference_malformed, pos + i);
+                    }
+                    const c = std.fmt.parseInt(u21, digits, if (hexadecimal) 16 else 10) catch
+                        return reader.fatal(.character_reference_malformed, pos + i);
                     if (!isChar(c)) return reader.fatal(.character_reference_malformed, pos + i);
                 } else {
                     const end = std.mem.indexOfScalarPos(u8, s, i, ';') orelse return reader.fatal(.entity_reference_unclosed, pos + i);
@@ -2631,6 +2635,21 @@ fn checkAttributeValue(reader: *Reader, n: usize) !void {
             else => return reader.fatal(.illegal_character, pos + i),
         }
     }
+}
+
+test "attribute character reference grammar" {
+    for ([_][]const u8{ "&#6_5;", "&#+65;", "&#x+41;", "&#x4_1;", "&#x4__1;" }) |reference| {
+        const doc = try std.fmt.allocPrint(std.testing.allocator, "<root value=\"{s}\"/>", .{reference});
+        defer std.testing.allocator.free(doc);
+        var static_reader: xml.Reader.Static = .init(std.testing.allocator, doc, .{});
+        defer static_reader.deinit();
+        try expectError(error.MalformedXml, static_reader.interface.read());
+        try expectEqual(.character_reference_malformed, static_reader.interface.errorCode());
+    }
+    var s: xml.Reader.Static = .init(std.testing.allocator, "<root value=\"&#65;&#x41;\"/>", .{});
+    defer s.deinit();
+    try expectEqual(.element_start, try s.interface.read());
+    try expectEqualStrings("AA", try s.interface.attributeValue(0));
 }
 
 fn checkAttributesNs(reader: *Reader) !void {
