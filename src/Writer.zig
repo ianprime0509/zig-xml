@@ -7,6 +7,15 @@
 //! Writer functions are named after the thing they write, e.g. `text`. The
 //! writer internally keeps track of the current state of the document,
 //! including tracking defined namespace prefixes.
+//!
+//! Some inputs cannot be represented in XML and would produce incorrect
+//! output if written verbatim. In safe build modes, the writer asserts
+//! against such input: comments containing `--` or ending in `-`, CDATA
+//! sections containing `]]>`, processing instructions containing `?>` in
+//! their data, and (in namespace-aware mode) element or attribute names
+//! using a namespace prefix which is not bound. In unsafe build modes
+//! these checks are skipped, and passing such input is illegal behavior
+//! which may produce incorrect XML.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -216,10 +225,14 @@ test xmlDeclaration {
 
 /// Starts an element.
 /// Asserts that the writer is not after the end of the root element.
+/// In namespace-aware mode, also asserts that any namespace prefix in
+/// `name` is bound (see `bindNs`); an unbound prefix would produce
+/// incorrect XML.
 pub fn elementStart(writer: *Writer, name: []const u8) WriteError!void {
     if (writer.options.namespace_aware) prefixed: {
         const colon_pos = std.mem.indexOfScalar(u8, name, ':') orelse break :prefixed;
         const prefix = name[0..colon_pos];
+        assert(writer.isPrefixBound(prefix));
         const local = name[colon_pos + 1 ..];
         try writer.elementStartInternal(prefix, local);
         return;
@@ -430,7 +443,10 @@ test elementEndEmpty {
 /// Asserts that the writer is in an element start.
 ///
 /// If the writer is namespace-aware, namespace declarations are recognized and
-/// registered for future use by "Ns"-suffixed functions.
+/// registered for future use by "Ns"-suffixed functions. In namespace-aware
+/// mode, also asserts that any namespace prefix in `name` (other than
+/// `xmlns` in a namespace declaration) is bound; an unbound prefix would
+/// produce incorrect XML.
 pub fn attribute(writer: *Writer, name: []const u8, value: []const u8) WriteError!void {
     assert(writer.state == .element_start);
     if (writer.options.namespace_aware) prefixed: {
@@ -442,6 +458,8 @@ pub fn attribute(writer: *Writer, name: []const u8, value: []const u8) WriteErro
         const colon_pos = std.mem.indexOfScalar(u8, name, ':') orelse break :prefixed;
         const prefix = name[0..colon_pos];
         const local = name[colon_pos + 1 ..];
+        // Namespace declarations bind their prefix rather than using it.
+        if (!std.mem.eql(u8, prefix, "xmlns")) assert(writer.isPrefixBound(prefix));
         if (std.mem.eql(u8, prefix, "xmlns")) {
             const new_prefix = try writer.addString(local);
             const new_ns = try writer.addString(value);
@@ -568,7 +586,11 @@ fn attributeText(writer: *Writer, s: []const u8) WriteError!void {
 }
 
 /// Writes a comment.
+/// Asserts that `s` does not contain `--` and does not end with `-`, as
+/// either would produce an incorrect comment.
 pub fn comment(writer: *Writer, s: []const u8) WriteError!void {
+    assert(std.mem.indexOf(u8, s, "--") == null);
+    assert(!std.mem.endsWith(u8, s, "-"));
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text, .end => {},
         .element_start => {
@@ -608,7 +630,10 @@ test comment {
 }
 
 /// Writes a PI (processing instruction).
+/// Asserts that `data` does not contain `?>`, as that would terminate the
+/// processing instruction early and produce incorrect XML.
 pub fn pi(writer: *Writer, target: []const u8, data: []const u8) WriteError!void {
+    assert(std.mem.indexOf(u8, data, "?>") == null);
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text, .end => {},
         .element_start => {
@@ -764,8 +789,11 @@ fn textWrite(writer: *Writer, s: []const u8) !void {
 }
 
 /// Writes a CDATA node.
-/// Asserts that the writer is in an element.
+/// Asserts that the writer is in an element, and that `s` does not contain
+/// `]]>`, as that would terminate the CDATA section early and produce
+/// incorrect XML.
 pub fn cdata(writer: *Writer, s: []const u8) WriteError!void {
+    assert(std.mem.indexOf(u8, s, "]]>") == null);
     switch (writer.state) {
         .after_structure_end, .text => {},
         .element_start => try writer.write(">"),
@@ -954,6 +982,22 @@ fn bindNsImmediate(writer: *Writer, prefix_str: StringIndex, ns: []const u8) !vo
     try ns_prefixes.put(writer.gpa, prefix_str, ns_str);
 }
 
+fn isPrefixBound(writer: *const Writer, prefix: []const u8) bool {
+    if (xml.predefined_namespace_uris.has(prefix)) return true;
+
+    var pending_ns = writer.pending_ns.iterator();
+    while (pending_ns.next()) |pending| {
+        if (std.mem.eql(u8, prefix, writer.string(pending.key_ptr.*))) return true;
+    }
+
+    for (writer.ns_prefixes.items) |ns_prefixes| {
+        for (ns_prefixes.keys()) |bound_prefix| {
+            if (std.mem.eql(u8, prefix, writer.string(bound_prefix))) return true;
+        }
+    }
+    return false;
+}
+
 fn getNsPrefix(writer: *Writer, ns: []const u8) ?[]const u8 {
     if (predefined_namespace_prefixes.get(ns)) |prefix| return prefix;
 
@@ -1049,6 +1093,33 @@ fn addPrefixedString(writer: *Writer, prefix: []const u8, s: []const u8) !String
 
 fn string(writer: *const Writer, index: StringIndex) []const u8 {
     return std.mem.sliceTo(writer.strings.items[@intFromEnum(index)..], 0);
+}
+
+
+test "safety checks" {
+    // In safe build modes, input which cannot be represented in XML
+    // triggers an assertion rather than producing incorrect output.
+    // These are covered by the assertions in `comment`, `cdata`, `pi`,
+    // `elementStart` and `attribute`; the valid counterparts below must
+    // keep working.
+    var bytes: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer bytes.deinit();
+    var writer: xml.Writer = .init(std.testing.allocator, &bytes.writer, .{});
+    defer writer.deinit();
+
+    try writer.bindNs("ex", "http://example.com");
+    try writer.elementStart("ex:root");
+    try writer.attribute("ex:key", "value");
+    try writer.comment(" a - b ");
+    try writer.pi("target", "a ? b > c");
+    try writer.cdata("a ]] b > c");
+    try writer.elementEnd();
+    try writer.eof();
+
+    try expectEqualStrings(
+        "<ex:root xmlns:ex=\"http://example.com\" ex:key=\"value\"><!-- a - b --><?target a ? b > c?><![CDATA[a ]] b > c]]></ex:root>",
+        bytes.written(),
+    );
 }
 
 test "namespace prefix strings resize bug" {
