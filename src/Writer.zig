@@ -13,11 +13,11 @@
 //! against such input: comments containing `--` or ending in `-`, CDATA
 //! sections containing `]]>`, processing instructions containing `?>` in
 //! their data, and (in namespace-aware mode) element or attribute names
-//! using a namespace prefix which is not bound when the start tag closes,
-//! the reserved `xmlns` prefix on elements, or invalid bindings of reserved
-//! prefixes and empty namespace URIs for non-default prefixes. In unsafe
-//! build modes these checks are skipped; passing such input is illegal behavior
-//! and may produce incorrect XML.
+//! with more than one colon or a prefix which is not bound when the start
+//! tag closes, the reserved `xmlns` prefix on elements, or invalid bindings
+//! of reserved prefixes and empty namespace URIs for non-default prefixes.
+//! In unsafe build modes these checks are skipped; passing such input is
+//! illegal behavior and may produce incorrect XML.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -231,8 +231,8 @@ test xmlDeclaration {
 
 /// Starts an element.
 /// Asserts that the writer is not after the end of the root element.
-/// In namespace-aware mode, the prefix must be bound by the time the start
-/// tag closes (see `bindNs`).
+/// In namespace-aware mode, names may contain at most one colon and the
+/// prefix must be bound by the time the start tag closes (see `bindNs`).
 pub fn elementStart(writer: *Writer, name: []const u8) WriteError!void {
     if (writer.options.namespace_aware) prefixed: {
         const colon_pos = std.mem.indexOfScalar(u8, name, ':') orelse break :prefixed;
@@ -267,7 +267,7 @@ test elementStart {
 
 /// Starts a namespaced element.
 /// Asserts that the writer is namespace-aware and not after the end of the
-/// root element.
+/// root element, and that `local` does not contain a colon.
 ///
 /// Currently, this function also asserts that `ns` is not empty, although that
 /// may be supported in the future.
@@ -318,6 +318,7 @@ test elementStartNs {
 }
 
 fn elementStartInternal(writer: *Writer, prefix: []const u8, local: []const u8) !void {
+    if (writer.options.namespace_aware) assert(std.mem.indexOfScalar(u8, local, ':') == null);
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text => {},
         .element_start => {
@@ -445,8 +446,9 @@ test elementEndEmpty {
 /// Asserts that the writer is in an element start.
 ///
 /// If the writer is namespace-aware, namespace declarations are recognized and
-/// registered for future use by "Ns"-suffixed functions. Any prefix used
-/// must be bound by the time the start tag closes.
+/// registered for future use by "Ns"-suffixed functions. Names may contain at
+/// most one colon; any prefix used must be bound by the time the start tag
+/// closes. Namespace declarations must respect the reserved-prefix and URI rules.
 pub fn attribute(writer: *Writer, name: []const u8, value: []const u8) WriteError!void {
     assert(writer.state == .element_start);
     if (writer.options.namespace_aware) prefixed: {
@@ -499,7 +501,8 @@ test attribute {
 }
 
 /// Adds a namespaced attribute to the current element start.
-/// Asserts that the writer is namespace-aware and in an element start.
+/// Asserts that the writer is namespace-aware and in an element start, and
+/// that `local` does not contain a colon.
 ///
 /// Currently, this function also asserts that `ns` is not empty, although that
 /// may be supported in the future.
@@ -558,6 +561,7 @@ test attributeNs {
 fn attributeInternal(writer: *Writer, prefix: []const u8, name: []const u8, value: []const u8) !void {
     assert(writer.state == .element_start);
     if (writer.options.namespace_aware) {
+        assert(std.mem.indexOfScalar(u8, name, ':') == null);
         if (std.mem.eql(u8, prefix, "xmlns")) {
             assert(validNsDeclaration(name, value));
         } else if (prefix.len == 0 and std.mem.eql(u8, name, "xmlns")) {
@@ -931,6 +935,8 @@ test embed {
 }
 
 /// Binds a namespace URI to a prefix.
+/// In namespace-aware mode, declarations must respect the reserved-prefix and
+/// URI rules, and prefixes may not contain colons.
 ///
 /// If the writer is currently inside an element start, the namespace is
 /// declared immediately. Otherwise, it will be declared on the next element
@@ -1184,6 +1190,20 @@ test "namespace declarations can follow names" {
         "<p:root q:key=\"value\" xmlns:p=\"urn:p\" xmlns:q=\"urn:q\" xml:lang=\"en\"><p:child xmlns:r=\"urn:r\"/><r:sibling xmlns:r=\"urn:other\"/></p:root>",
         bytes.written(),
     );
+}
+
+test "colons in namespace-unaware names" {
+    var bytes: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer bytes.deinit();
+    var writer: xml.Writer = .init(std.testing.allocator, &bytes.writer, .{ .namespace_aware = false });
+    defer writer.deinit();
+
+    try writer.elementStart("p:q:r");
+    try writer.attribute("a:b:c", "value");
+    try writer.elementEndEmpty();
+    try writer.eof();
+
+    try expectEqualStrings("<p:q:r a:b:c=\"value\"/>", bytes.written());
 }
 
 test "namespace declaration constraints" {
