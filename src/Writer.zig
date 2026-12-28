@@ -13,8 +13,9 @@
 //! against such input: comments containing `--` or ending in `-`, CDATA
 //! sections containing `]]>`, processing instructions containing `?>` in
 //! their data, and (in namespace-aware mode) element or attribute names
-//! with more than one colon or a prefix which is not bound when the start
-//! tag closes, the reserved `xmlns` prefix on elements, or invalid bindings
+//! with more than one colon, an empty local part, or a prefix which is not
+//! bound when the start tag closes, the reserved `xmlns` prefix on elements,
+//! or invalid bindings
 //! of reserved prefixes and empty namespace URIs for non-default prefixes.
 //! In unsafe build modes these checks are skipped; passing such input is
 //! illegal behavior and may produce incorrect XML.
@@ -231,8 +232,9 @@ test xmlDeclaration {
 
 /// Starts an element.
 /// Asserts that the writer is not after the end of the root element.
-/// In namespace-aware mode, names may contain at most one colon and the
-/// prefix must be bound by the time the start tag closes (see `bindNs`).
+/// In namespace-aware mode, names may contain at most one colon, the local
+/// part may not be empty, and the prefix must be bound by the time the start
+/// tag closes (see `bindNs`).
 pub fn elementStart(writer: *Writer, name: []const u8) WriteError!void {
     if (writer.options.namespace_aware) prefixed: {
         const colon_pos = std.mem.indexOfScalar(u8, name, ':') orelse break :prefixed;
@@ -267,7 +269,7 @@ test elementStart {
 
 /// Starts a namespaced element.
 /// Asserts that the writer is namespace-aware and not after the end of the
-/// root element, and that `local` does not contain a colon.
+/// root element, and that `local` is not empty and does not contain a colon.
 ///
 /// Currently, this function also asserts that `ns` is not empty, although that
 /// may be supported in the future.
@@ -318,7 +320,10 @@ test elementStartNs {
 }
 
 fn elementStartInternal(writer: *Writer, prefix: []const u8, local: []const u8) !void {
-    if (writer.options.namespace_aware) assert(std.mem.indexOfScalar(u8, local, ':') == null);
+    if (writer.options.namespace_aware) {
+        assert(local.len > 0);
+        assert(std.mem.indexOfScalar(u8, local, ':') == null);
+    }
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text => {},
         .element_start => {
@@ -356,7 +361,12 @@ fn elementStartInternal(writer: *Writer, prefix: []const u8, local: []const u8) 
         try ns_prefixes.ensureUnusedCapacity(writer.gpa, writer.pending_ns.count());
         var pending_ns_iter = writer.pending_ns.iterator();
         while (pending_ns_iter.next()) |pending_ns| {
-            try writer.attributeInternal("xmlns", writer.string(pending_ns.key_ptr.*), writer.string(pending_ns.value_ptr.*));
+            const pending_prefix = writer.string(pending_ns.key_ptr.*);
+            if (pending_prefix.len > 0) {
+                try writer.attributeInternal("xmlns", pending_prefix, writer.string(pending_ns.value_ptr.*));
+            } else {
+                try writer.attributeInternal("", "xmlns", writer.string(pending_ns.value_ptr.*));
+            }
             // The pending_ns strings point into the string memory of the
             // enclosing element, so they are guaranteed to remain valid for
             // the lifetime of the current element.
@@ -447,8 +457,9 @@ test elementEndEmpty {
 ///
 /// If the writer is namespace-aware, namespace declarations are recognized and
 /// registered for future use by "Ns"-suffixed functions. Names may contain at
-/// most one colon; any prefix used must be bound by the time the start tag
-/// closes. Namespace declarations must respect the reserved-prefix and URI rules.
+/// most one colon and a non-empty local part; any prefix used must be bound
+/// by the time the start tag closes. Namespace declarations must respect the
+/// reserved-prefix and URI rules.
 pub fn attribute(writer: *Writer, name: []const u8, value: []const u8) WriteError!void {
     assert(writer.state == .element_start);
     if (writer.options.namespace_aware) prefixed: {
@@ -502,7 +513,7 @@ test attribute {
 
 /// Adds a namespaced attribute to the current element start.
 /// Asserts that the writer is namespace-aware and in an element start, and
-/// that `local` does not contain a colon.
+/// that `local` is not empty and does not contain a colon.
 ///
 /// Currently, this function also asserts that `ns` is not empty, although that
 /// may be supported in the future.
@@ -561,6 +572,7 @@ test attributeNs {
 fn attributeInternal(writer: *Writer, prefix: []const u8, name: []const u8, value: []const u8) !void {
     assert(writer.state == .element_start);
     if (writer.options.namespace_aware) {
+        assert(name.len > 0);
         assert(std.mem.indexOfScalar(u8, name, ':') == null);
         if (std.mem.eql(u8, prefix, "xmlns")) {
             assert(validNsDeclaration(name, value));
@@ -990,7 +1002,12 @@ fn bindNsInternal(writer: *Writer, prefix_str: StringIndex, ns: []const u8) !voi
 
 fn bindNsImmediate(writer: *Writer, prefix_str: StringIndex, ns: []const u8) !void {
     const ns_str = try writer.addString(ns);
-    try writer.attributeInternal("xmlns", writer.string(prefix_str), ns);
+    const prefix = writer.string(prefix_str);
+    if (prefix.len > 0) {
+        try writer.attributeInternal("xmlns", prefix, ns);
+    } else {
+        try writer.attributeInternal("", "xmlns", ns);
+    }
     const ns_prefixes = &writer.ns_prefixes.items[writer.ns_prefixes.items.len - 1];
     try ns_prefixes.put(writer.gpa, prefix_str, ns_str);
 }
@@ -1147,6 +1164,7 @@ test "safety checks" {
     try writer.bindNs("ex", "http://example.com");
     try writer.elementStart("ex:root");
     try writer.attribute("ex:key", "value");
+    try writer.attribute("xmlns", "http://example.com/default");
     try writer.comment(" a - b ");
     try writer.pi("target", "a ? b > c");
     try writer.cdata("a ]] b > c");
@@ -1154,7 +1172,7 @@ test "safety checks" {
     try writer.eof();
 
     try expectEqualStrings(
-        "<ex:root xmlns:ex=\"http://example.com\" ex:key=\"value\"><!-- a - b --><?target a ? b > c?><![CDATA[a ]] b > c]]></ex:root>",
+        "<ex:root xmlns:ex=\"http://example.com\" ex:key=\"value\" xmlns=\"http://example.com/default\"><!-- a - b --><?target a ? b > c?><![CDATA[a ]] b > c]]></ex:root>",
         bytes.written(),
     );
 }
