@@ -13,9 +13,11 @@
 //! against such input: comments containing `--` or ending in `-`, CDATA
 //! sections containing `]]>`, processing instructions containing `?>` in
 //! their data, and (in namespace-aware mode) element or attribute names
-//! using a namespace prefix which is not bound. In unsafe build modes
-//! these checks are skipped, and passing such input is illegal behavior
-//! which may produce incorrect XML.
+//! using a namespace prefix which is not bound when the start tag closes,
+//! the reserved `xmlns` prefix on elements, or invalid bindings of reserved
+//! prefixes and empty namespace URIs for non-default prefixes. In unsafe
+//! build modes these checks are skipped; passing such input is illegal behavior
+//! and may produce incorrect XML.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -41,6 +43,8 @@ element_names: std.ArrayList(StringIndex),
 ns_prefixes: std.ArrayList(std.array_hash_map.Auto(StringIndex, StringIndex)),
 /// Pending namespace prefixes to be declared on the next element start.
 pending_ns: std.array_hash_map.Auto(StringIndex, StringIndex),
+/// Attribute prefixes whose bindings must be checked when the start tag closes.
+unchecked_prefixes: std.ArrayList(StringIndex),
 /// A counter for the next generated `ns123` namespace prefix to be used.
 gen_ns_prefix_counter: u32,
 
@@ -118,6 +122,7 @@ pub fn init(gpa: Allocator, writer: *std.Io.Writer, options: Options) Writer {
         .element_names = .empty,
         .ns_prefixes = .empty,
         .pending_ns = .empty,
+        .unchecked_prefixes = .empty,
         .gen_ns_prefix_counter = 0,
 
         .out = writer,
@@ -132,6 +137,7 @@ pub fn deinit(writer: *Writer) void {
     for (writer.ns_prefixes.items) |*map| map.deinit(writer.gpa);
     writer.ns_prefixes.deinit(writer.gpa);
     writer.pending_ns.deinit(writer.gpa);
+    writer.unchecked_prefixes.deinit(writer.gpa);
     writer.* = undefined;
 }
 
@@ -225,14 +231,12 @@ test xmlDeclaration {
 
 /// Starts an element.
 /// Asserts that the writer is not after the end of the root element.
-/// In namespace-aware mode, also asserts that any namespace prefix in
-/// `name` is bound (see `bindNs`); an unbound prefix would produce
-/// incorrect XML.
+/// In namespace-aware mode, the prefix must be bound by the time the start
+/// tag closes (see `bindNs`).
 pub fn elementStart(writer: *Writer, name: []const u8) WriteError!void {
     if (writer.options.namespace_aware) prefixed: {
         const colon_pos = std.mem.indexOfScalar(u8, name, ':') orelse break :prefixed;
         const prefix = name[0..colon_pos];
-        assert(writer.isPrefixBound(prefix));
         const local = name[colon_pos + 1 ..];
         try writer.elementStartInternal(prefix, local);
         return;
@@ -317,7 +321,7 @@ fn elementStartInternal(writer: *Writer, prefix: []const u8, local: []const u8) 
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text => {},
         .element_start => {
-            try writer.write(">");
+            try writer.closeStartTag(">");
             try writer.newLineAndIndent();
         },
         .after_structure_end => {
@@ -365,28 +369,17 @@ fn elementStartInternal(writer: *Writer, prefix: []const u8, local: []const u8) 
 /// Ends the currently open element.
 /// Asserts that the writer is inside an element.
 pub fn elementEnd(writer: *Writer) WriteError!void {
-    const name = @as(?StringIndex, writer.element_names.pop()).?;
+    if (writer.state == .element_start) try writer.closeStartTag(">");
+    const name = writer.element_names.pop().?;
     switch (writer.state) {
         .text => {},
-        .element_start => {
-            try writer.write(">");
-            try writer.newLineAndIndent();
-        },
-        .after_structure_end => {
-            try writer.newLineAndIndent();
-        },
+        .element_start, .after_structure_end => try writer.newLineAndIndent(),
         .start, .after_bom, .after_xml_declaration, .end, .eof => unreachable,
     }
     try writer.write("</");
     try writer.write(writer.string(name));
     try writer.write(">");
-    writer.state = if (writer.element_names.items.len > 0) .after_structure_end else .end;
-    writer.strings.shrinkRetainingCapacity(@intFromEnum(name));
-    if (writer.options.namespace_aware) {
-        var ns_prefixes = writer.ns_prefixes.pop().?;
-        ns_prefixes.deinit(writer.gpa);
-        writer.pending_ns.clearRetainingCapacity();
-    }
+    writer.finishElement(name);
 }
 
 test elementEnd {
@@ -413,10 +406,19 @@ test elementEnd {
 /// Ends the currently open element as an empty element (`<foo/>`).
 /// Asserts that the writer is in an element start.
 pub fn elementEndEmpty(writer: *Writer) WriteError!void {
-    _ = writer.element_names.pop();
     assert(writer.state == .element_start);
-    try writer.write("/>");
+    try writer.closeStartTag("/>");
+    writer.finishElement(writer.element_names.pop().?);
+}
+
+fn finishElement(writer: *Writer, name: StringIndex) void {
     writer.state = if (writer.element_names.items.len > 0) .after_structure_end else .end;
+    writer.strings.shrinkRetainingCapacity(@intFromEnum(name));
+    if (writer.options.namespace_aware) {
+        var ns_prefixes = writer.ns_prefixes.pop().?;
+        ns_prefixes.deinit(writer.gpa);
+        writer.pending_ns.clearRetainingCapacity();
+    }
 }
 
 test elementEndEmpty {
@@ -443,10 +445,8 @@ test elementEndEmpty {
 /// Asserts that the writer is in an element start.
 ///
 /// If the writer is namespace-aware, namespace declarations are recognized and
-/// registered for future use by "Ns"-suffixed functions. In namespace-aware
-/// mode, also asserts that any namespace prefix in `name` (other than
-/// `xmlns` in a namespace declaration) is bound; an unbound prefix would
-/// produce incorrect XML.
+/// registered for future use by "Ns"-suffixed functions. Any prefix used
+/// must be bound by the time the start tag closes.
 pub fn attribute(writer: *Writer, name: []const u8, value: []const u8) WriteError!void {
     assert(writer.state == .element_start);
     if (writer.options.namespace_aware) prefixed: {
@@ -458,13 +458,13 @@ pub fn attribute(writer: *Writer, name: []const u8, value: []const u8) WriteErro
         const colon_pos = std.mem.indexOfScalar(u8, name, ':') orelse break :prefixed;
         const prefix = name[0..colon_pos];
         const local = name[colon_pos + 1 ..];
-        // Namespace declarations bind their prefix rather than using it.
-        if (!std.mem.eql(u8, prefix, "xmlns")) assert(writer.isPrefixBound(prefix));
         if (std.mem.eql(u8, prefix, "xmlns")) {
             const new_prefix = try writer.addString(local);
             const new_ns = try writer.addString(value);
             const ns_prefixes = &writer.ns_prefixes.items[writer.ns_prefixes.items.len - 1];
             try ns_prefixes.put(writer.gpa, new_prefix, new_ns);
+        } else if (std.debug.runtime_safety and !writer.isPrefixBound(prefix)) {
+            try writer.unchecked_prefixes.append(writer.gpa, try writer.addString(prefix));
         }
         try writer.attributeInternal(prefix, local, value);
         return;
@@ -557,6 +557,13 @@ test attributeNs {
 
 fn attributeInternal(writer: *Writer, prefix: []const u8, name: []const u8, value: []const u8) !void {
     assert(writer.state == .element_start);
+    if (writer.options.namespace_aware) {
+        if (std.mem.eql(u8, prefix, "xmlns")) {
+            assert(validNsDeclaration(name, value));
+        } else if (prefix.len == 0 and std.mem.eql(u8, name, "xmlns")) {
+            assert(validNsDeclaration("", value));
+        }
+    }
     try writer.write(" ");
     if (prefix.len > 0) {
         try writer.write(prefix);
@@ -594,7 +601,7 @@ pub fn comment(writer: *Writer, s: []const u8) WriteError!void {
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text, .end => {},
         .element_start => {
-            try writer.write(">");
+            try writer.closeStartTag(">");
             try writer.newLineAndIndent();
         },
         .after_structure_end => {
@@ -637,7 +644,7 @@ pub fn pi(writer: *Writer, target: []const u8, data: []const u8) WriteError!void
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .text, .end => {},
         .element_start => {
-            try writer.write(">");
+            try writer.closeStartTag(">");
             try writer.newLineAndIndent();
         },
         .after_structure_end => {
@@ -767,7 +774,7 @@ test textWriter {
 fn textStart(writer: *Writer) !void {
     switch (writer.state) {
         .after_structure_end, .text => {},
-        .element_start => try writer.write(">"),
+        .element_start => try writer.closeStartTag(">"),
         .start, .after_bom, .after_xml_declaration, .end, .eof => unreachable,
     }
     writer.state = .text;
@@ -796,7 +803,7 @@ pub fn cdata(writer: *Writer, s: []const u8) WriteError!void {
     assert(std.mem.indexOf(u8, s, "]]>") == null);
     switch (writer.state) {
         .after_structure_end, .text => {},
-        .element_start => try writer.write(">"),
+        .element_start => try writer.closeStartTag(">"),
         .start, .after_bom, .after_xml_declaration, .end, .eof => unreachable,
     }
     try writer.write("<![CDATA[");
@@ -827,7 +834,7 @@ test cdata {
 pub fn characterReference(writer: *Writer, c: u21) WriteError!void {
     switch (writer.state) {
         .after_structure_end, .text => {},
-        .element_start => try writer.write(">"),
+        .element_start => try writer.closeStartTag(">"),
         .start, .after_bom, .after_xml_declaration, .end, .eof => unreachable,
     }
     const fmt = "&#x{X};";
@@ -858,7 +865,7 @@ test characterReference {
 pub fn entityReference(writer: *Writer, name: []const u8) WriteError!void {
     switch (writer.state) {
         .after_structure_end, .text => {},
-        .element_start => try writer.write(">"),
+        .element_start => try writer.closeStartTag(">"),
         .start, .after_bom, .after_xml_declaration, .end, .eof => unreachable,
     }
     try writer.write("&");
@@ -892,7 +899,7 @@ test entityReference {
 pub fn embed(writer: *Writer, s: []const u8) WriteError!void {
     switch (writer.state) {
         .start, .after_bom, .after_xml_declaration, .after_structure_end, .text, .end => {},
-        .element_start => try writer.write(">"),
+        .element_start => try writer.closeStartTag(">"),
         .eof => unreachable,
     }
     try writer.write(s);
@@ -982,20 +989,45 @@ fn bindNsImmediate(writer: *Writer, prefix_str: StringIndex, ns: []const u8) !vo
     try ns_prefixes.put(writer.gpa, prefix_str, ns_str);
 }
 
+fn validNsDeclaration(prefix: []const u8, ns: []const u8) bool {
+    return (prefix.len == 0 or ns.len > 0) and
+        !std.mem.eql(u8, prefix, "xmlns") and
+        !std.mem.eql(u8, ns, ns_xmlns) and
+        std.mem.eql(u8, prefix, "xml") == std.mem.eql(u8, ns, xml.ns_xml);
+}
+
 fn isPrefixBound(writer: *const Writer, prefix: []const u8) bool {
-    if (xml.predefined_namespace_uris.has(prefix)) return true;
+    if (std.mem.eql(u8, prefix, "xml")) return true;
+    if (std.mem.eql(u8, prefix, "xmlns")) return false;
 
-    var pending_ns = writer.pending_ns.iterator();
-    while (pending_ns.next()) |pending| {
-        if (std.mem.eql(u8, prefix, writer.string(pending.key_ptr.*))) return true;
-    }
-
-    for (writer.ns_prefixes.items) |ns_prefixes| {
-        for (ns_prefixes.keys()) |bound_prefix| {
-            if (std.mem.eql(u8, prefix, writer.string(bound_prefix))) return true;
+    var i = writer.ns_prefixes.items.len;
+    while (i > 0) {
+        i -= 1;
+        const scope = writer.ns_prefixes.items[i];
+        for (scope.keys(), scope.values()) |key, value| {
+            if (std.mem.eql(u8, prefix, writer.string(key))) return writer.string(value).len > 0;
         }
     }
     return false;
+}
+
+fn startTagPrefixesBound(writer: *const Writer) bool {
+    const name = writer.string(writer.element_names.getLast());
+    if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
+        if (!writer.isPrefixBound(name[0..colon])) return false;
+    }
+    for (writer.unchecked_prefixes.items) |prefix| {
+        if (!writer.isPrefixBound(writer.string(prefix))) return false;
+    }
+    return true;
+}
+
+fn closeStartTag(writer: *Writer, end: []const u8) !void {
+    if (std.debug.runtime_safety and writer.options.namespace_aware) {
+        assert(writer.startTagPrefixesBound());
+    }
+    try writer.write(end);
+    writer.unchecked_prefixes.clearRetainingCapacity();
 }
 
 fn getNsPrefix(writer: *Writer, ns: []const u8) ?[]const u8 {
@@ -1095,7 +1127,6 @@ fn string(writer: *const Writer, index: StringIndex) []const u8 {
     return std.mem.sliceTo(writer.strings.items[@intFromEnum(index)..], 0);
 }
 
-
 test "safety checks" {
     // In safe build modes, input which cannot be represented in XML
     // triggers an assertion rather than producing incorrect output.
@@ -1120,6 +1151,50 @@ test "safety checks" {
         "<ex:root xmlns:ex=\"http://example.com\" ex:key=\"value\"><!-- a - b --><?target a ? b > c?><![CDATA[a ]] b > c]]></ex:root>",
         bytes.written(),
     );
+}
+
+test "namespace declarations can follow names" {
+    var bytes: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer bytes.deinit();
+    var writer: xml.Writer = .init(std.testing.allocator, &bytes.writer, .{});
+    defer writer.deinit();
+
+    try writer.elementStart("p:root");
+    try writer.attribute("q:key", "value");
+    try expectEqual(false, writer.startTagPrefixesBound());
+    try writer.bindNs("p", "urn:p");
+    if (std.debug.runtime_safety) try expectEqual(false, writer.startTagPrefixesBound());
+    try writer.attribute("xmlns:q", "urn:q");
+    try writer.attribute("xml:lang", "en");
+    try expectEqual(true, writer.startTagPrefixesBound());
+
+    try writer.elementStart("p:child");
+    try writer.attribute("xmlns:r", "urn:r");
+    try writer.elementEndEmpty();
+    try expectEqual(false, writer.isPrefixBound("r"));
+
+    try writer.elementStart("r:sibling");
+    try expectEqual(false, writer.startTagPrefixesBound());
+    try writer.bindNs("r", "urn:other");
+    try writer.elementEndEmpty();
+    try writer.elementEnd();
+    try writer.eof();
+
+    try expectEqualStrings(
+        "<p:root q:key=\"value\" xmlns:p=\"urn:p\" xmlns:q=\"urn:q\" xml:lang=\"en\"><p:child xmlns:r=\"urn:r\"/><r:sibling xmlns:r=\"urn:other\"/></p:root>",
+        bytes.written(),
+    );
+}
+
+test "namespace declaration constraints" {
+    try expectEqual(true, validNsDeclaration("", ""));
+    try expectEqual(true, validNsDeclaration("p", "urn:p"));
+    try expectEqual(true, validNsDeclaration("xml", xml.ns_xml));
+    try expectEqual(false, validNsDeclaration("p", ""));
+    try expectEqual(false, validNsDeclaration("xmlns", "urn:p"));
+    try expectEqual(false, validNsDeclaration("xml", "urn:p"));
+    try expectEqual(false, validNsDeclaration("p", xml.ns_xml));
+    try expectEqual(false, validNsDeclaration("", ns_xmlns));
 }
 
 test "namespace prefix strings resize bug" {
