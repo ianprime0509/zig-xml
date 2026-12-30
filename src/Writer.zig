@@ -45,7 +45,7 @@ ns_prefixes: std.ArrayList(std.array_hash_map.Auto(StringIndex, StringIndex)),
 /// Pending namespace prefixes to be declared on the next element start.
 pending_ns: std.array_hash_map.Auto(StringIndex, StringIndex),
 /// Attribute prefixes whose bindings must be checked when the start tag closes.
-unchecked_prefixes: std.ArrayList(StringIndex),
+unchecked_prefixes: if (std.debug.runtime_safety) std.ArrayList(StringIndex) else void,
 /// A counter for the next generated `ns123` namespace prefix to be used.
 gen_ns_prefix_counter: u32,
 
@@ -123,7 +123,7 @@ pub fn init(gpa: Allocator, writer: *std.Io.Writer, options: Options) Writer {
         .element_names = .empty,
         .ns_prefixes = .empty,
         .pending_ns = .empty,
-        .unchecked_prefixes = .empty,
+        .unchecked_prefixes = if (std.debug.runtime_safety) .empty,
         .gen_ns_prefix_counter = 0,
 
         .out = writer,
@@ -138,7 +138,7 @@ pub fn deinit(writer: *Writer) void {
     for (writer.ns_prefixes.items) |*map| map.deinit(writer.gpa);
     writer.ns_prefixes.deinit(writer.gpa);
     writer.pending_ns.deinit(writer.gpa);
-    writer.unchecked_prefixes.deinit(writer.gpa);
+    if (std.debug.runtime_safety) writer.unchecked_prefixes.deinit(writer.gpa);
     writer.* = undefined;
 }
 
@@ -1039,8 +1039,10 @@ fn startTagPrefixesBound(writer: *const Writer) bool {
     if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
         if (!writer.isPrefixBound(name[0..colon])) return false;
     }
-    for (writer.unchecked_prefixes.items) |prefix| {
-        if (!writer.isPrefixBound(writer.string(prefix))) return false;
+    if (std.debug.runtime_safety) {
+        for (writer.unchecked_prefixes.items) |prefix| {
+            if (!writer.isPrefixBound(writer.string(prefix))) return false;
+        }
     }
     return true;
 }
@@ -1050,7 +1052,7 @@ fn closeStartTag(writer: *Writer, end: []const u8) !void {
         assert(writer.startTagPrefixesBound());
     }
     try writer.write(end);
-    writer.unchecked_prefixes.clearRetainingCapacity();
+    if (std.debug.runtime_safety) writer.unchecked_prefixes.clearRetainingCapacity();
 }
 
 fn getNsPrefix(writer: *Writer, ns: []const u8) ?[]const u8 {
